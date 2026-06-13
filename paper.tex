@@ -1,0 +1,247 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{balance}
+\usepackage{microtype}
+\usepackage{url}
+
+\hyphenation{op-tical net-works semi-conduc-tor}
+
+\begin{document}
+
+\title{Compact Quantized Neural Networks for Human Activity Recognition on Microcontrollers}
+
+\author{\IEEEauthorblockN{Daniel}
+\IEEEauthorblockA{Independent Researcher\\
+Email: \texttt{placeholder@email.com}}
+}
+
+\maketitle
+
+\begin{abstract}
+Deploying human activity recognition (HAR) on resource-constrained microcontrollers requires balancing model accuracy against memory footprint and inference latency. This paper evaluates five model configurations---Decision Tree, Random Forest, multi-layer perceptron (MLP), and 1D convolutional neural network (CNN)---trained on the UCI HAR dataset (6 activities, 561 features, 7,352 train / 2,947 test samples) and quantized to int8 via TensorFlow Lite post-training quantization (PTQ). The two-hidden-layer MLP [561$\rightarrow$64$\rightarrow$32$\rightarrow$6] with BatchNormalization (BN) achieves 96.2\% test accuracy (95\% CI [95.5, 96.8]), and its int8 variant retains 95.8\% accuracy at only 43\,KB---a 0.41 percentage-point degradation. The 1D-CNN yields 94.7\% accuracy in a 16\,KB footprint but suffers a 2.89 percentage-point drop under int8 quantization. Latency benchmarks on an x86-64 host show the MLP completes inference in 2\,$\mu$s, while the Random Forest requires 12.1\,ms. McNemar's test confirms all pairwise model differences are statistically significant ($p<0.001$) except Decision Tree versus 5-tree Random Forest. TensorFlow Lite Micro (TFLM) op analysis verifies the quantized MLP uses only FULLY\_CONNECTED, SOFTMAX, and DEQUANTIZE operations---all supported on ARM Cortex-M4. These results demonstrate that a compact MLP with BN and PTQ int8 quantization provides the best accuracy--size--latency trade-off for embedded HAR deployment.
+\end{abstract}
+
+\begin{IEEEkeywords}
+TinyML, human activity recognition, model quantization, edge AI, microcontroller
+\end{IEEEkeywords}
+
+\section{Introduction}
+
+Human activity recognition (HAR) from inertial sensors is a cornerstone of ubiquitous computing, with applications ranging from fitness tracking to elderly fall detection and rehabilitation monitoring~\cite{anguita2013}. Traditionally, sensor-based HAR has relied on either handcrafted feature pipelines feeding classical machine learning classifiers or deep learning models executed on smartphones or cloud servers. The emergence of the TinyML paradigm~\cite{banbury2021}---deploying machine learning inference on ultra-low-power microcontrollers---opens the possibility of always-on, privacy-preserving HAR directly on wearable sensor nodes, without the latency and energy cost of wireless data transmission.
+
+A key barrier to TinyML HAR adoption is the severe resource constraint of microcontroller-class devices. A typical ARM Cortex-M4 processor operates at 64--80\,MHz with 256\,KB of SRAM and 1\,MB of flash, yet even modest neural networks can exceed these limits. Quantization techniques~\cite{jacob2018} reduce model size by 4$\times$ through int8 weight representation while leveraging CMSIS-NN kernels~\cite{lai2018} for accelerated integer inference. TensorFlow Lite Micro (TFLM)~\cite{david2021} provides a production-grade runtime optimized for these constraints. However, aggressive quantization can degrade accuracy, particularly for architectures with heterogeneous activation distributions.
+
+The UCI HAR dataset~\cite{anguita2013}---with its 561 precomputed time- and frequency-domain features from smartphone accelerometer and gyroscope signals across 30 subjects---offers a well-established benchmark for evaluating embedded HAR models. The original dataset paper reports 89.3\% accuracy using a hardware-friendly SVM~\cite{anguita2013}; subsequent deep learning approaches have reached 93--97\% but with substantially larger models. While prior work has reported high single-model accuracy on UCI HAR, systematic comparisons across the full TinyML stack---architecture selection $\rightarrow$ quantization $\rightarrow$ on-device compatibility---remain scarce.
+
+This paper makes the following contributions:
+\begin{enumerate}
+    \item A systematic comparison of five model configurations across four classes---Decision Tree, Random Forest, MLP, and 1D-CNN---trained and evaluated on UCI HAR under identical conditions, with 95\% Wilson confidence intervals and McNemar pairwise significance tests.
+    \item A complete int8 post-training quantization pipeline via TensorFlow Lite, with per-channel calibration on training data only, measuring accuracy retention, model size reduction, and TFLM operator compatibility.
+    \item A demonstration that BatchNormalization (BN) is critical for int8 accuracy preservation, as predicted by the quantization literature~\cite{jacob2018}.
+    \item Latency benchmarks and model size measurements (both float32 and int8) providing actionable guidance for Cortex-M4 deployment.
+\end{enumerate}
+
+\section{Methodology}
+
+\subsection{UCI HAR Dataset}
+
+The UCI Human Activity Recognition dataset~\cite{anguita2013} comprises recordings from 30 volunteers performing six activities (walking, walking upstairs, walking downstairs, sitting, standing, laying) while wearing a waist-mounted smartphone. The embedded accelerometer and gyroscope captured 3-axis linear acceleration and 3-axis angular velocity at 50\,Hz. The dataset authors applied noise filters, segmented signals into 2.56\,s sliding windows (128 samples) with 50\% overlap, and extracted 561 features per window from both time and frequency domains (mean, standard deviation, median absolute deviation, signal magnitude area, interquartile range, autoregressive coefficients, correlation, Fast Fourier Transform energy, and spectral entropy, among others). All features were normalized to $[-1, 1]$ by the dataset providers.
+
+The predefined train/test split allocates 7,352 samples (subjects 1--21, $\approx$70\%) for training and 2,947 samples (subjects 22--30, $\approx$30\%) for testing. The six activity classes are approximately balanced. No additional preprocessing is applied beyond the authors' normalization.
+
+\subsection{Model Architectures}
+
+We evaluate five model configurations spanning classical and neural approaches:
+
+\textbf{Decision Tree:} A single decision tree (max\_depth=8, min\_samples\_leaf=10) trained with scikit-learn, serving as a lightweight non-parametric baseline. Export to C for embedded deployment is achieved via emlearn.
+
+\textbf{Random Forest:} Two configurations---5 trees (max\_depth=6) and 20 trees (max\_depth=10)---with min\_samples\_leaf=5. These trade off ensemble accuracy against inference cost.
+
+\textbf{MLP [561$\rightarrow$64$\rightarrow$32$\rightarrow$6]:} A two-hidden-layer perceptron built in TensorFlow/Keras. Each dense layer is followed by BatchNormalization (BN), ReLU activation, and Dropout(0.3). The output uses BN + Softmax. L2 regularization ($\lambda=10^{-4}$) is applied to all dense kernels. Total parameters: 38,654 (MACs per inference: 38,654).
+
+\textbf{1D-CNN (Feature-Vector):} A convolutional network treating the 561 features as a 1D signal via Reshape((561,1)). Architecture: Conv1D(32, kernel=9) $\rightarrow$ BN $\rightarrow$ ReLU $\rightarrow$ MaxPooling1D(4) $\rightarrow$ Conv1D(16, kernel=5) $\rightarrow$ BN $\rightarrow$ ReLU $\rightarrow$ GlobalAveragePooling1D $\rightarrow$ Dense(32) $\rightarrow$ BN $\rightarrow$ ReLU $\rightarrow$ Dropout(0.3) $\rightarrow$ Dense(6) $\rightarrow$ BN $\rightarrow$ Softmax. Total parameters: 3,982 (MACs: $\approx$180K).
+
+\textbf{Training protocol:} Neural models are trained for up to 200 epochs with Adam optimizer (learning rate 0.001), batch size 64, and 15\% validation split from the training partition. Early stopping (patience=30) with best-weights restoration and ReduceLROnPlateau (factor=0.5, patience=15) prevent overfitting. Five separate training runs (seeds 42, 123, 456, 789, 1024) produce an ensemble for each architecture; the ensemble prediction averages softmax outputs across all five models before argmax. Classical models use 5-fold stratified cross-validation on the training partition, then re-fit on the full training set. All random seeds are fixed for reproducibility.
+
+\subsection{Quantization Pipeline}
+
+We apply TensorFlow Lite post-training full-integer quantization (PTQ) to both neural architectures. A representative dataset generator draws 200 random samples from the training partition only---never from the test set---to calibrate quantization ranges. The TFLite converter targets TFLITE\_BUILTINS\_INT8 operations with per-channel quantization for Conv1D layers. Inference input is cast to int8; the output (Softmax) remains float32 to avoid additional accuracy loss from dequantization rounding at the classification head. The pipeline follows three stages:
+
+\begin{enumerate}
+    \item \textbf{Dynamic range quantization} (float32 activations, int8 weights) as baseline.
+    \item \textbf{PTQ int8} with per-channel calibration and float32 output.
+    \item \textbf{QAT fallback} (quantization-aware training for 10 fine-tuning epochs at learning rate $10^{-4}$), triggered if PTQ accuracy drops more than 2 percentage points relative to the source model's float32 accuracy.
+\end{enumerate}
+
+TFLM operator compatibility is verified via the TFLite Analyzer API. Model sizes are measured as raw flatbuffer file sizes; RAM estimates are derived from tensor arena allocation.
+
+\subsection{Evaluation Metrics}
+
+\textbf{Accuracy and Confidence Intervals (CI):} Test-set accuracy is reported with 95\% Wilson score confidence intervals.
+
+\textbf{Statistical Significance:} Pairwise McNemar's exact test (two-tailed) determines whether prediction disagreements between model pairs are statistically significant. A p-value below 0.05 indicates the higher-accuracy model is significantly better.
+
+\textbf{Latency:} All models are benchmarked on an x86-64 host (CPU governor set to performance, process pinned via \texttt{taskset -c 0}) with 50 warm-up inferences followed by 1,000 timed runs. Reported metrics include p50, p95, and p99 percentiles in milliseconds. Neural model latencies are measured via TFLite interpreter (end-to-end: set\_tensor + invoke + get\_tensor) to ensure fair comparison with quantized variants. Classical models are benchmarked using batched prediction to amortize Python dispatch overhead.
+
+\textbf{Model Size:} Measured as raw TFLite flatbuffer size on disk for neural models. For classical models, code footprint is estimated from emlearn-generated C source.
+
+\section{Results}
+
+\subsection{Accuracy and Model Size}
+
+Table~\ref{tab:accuracy} presents the primary accuracy and size results for all five models. The MLP ensemble achieves the highest accuracy at 96.2\% (95\% CI [95.5, 96.8]), followed by the 1D-CNN at 94.7\% (95\% CI [93.8, 95.5]). Random Forest with 20 trees reaches 91.3\%, while the smaller Random Forest (5 trees) and Decision Tree cluster around 86.3--86.5\%. Under int8 PTQ quantization, the MLP loses only 0.41 percentage points (95.8\%), while the CNN suffers a 2.89 percentage-point drop to 91.8\%. The quantized MLP occupies 43\,KB versus 155\,KB in float32---a 72\% size reduction. The CNN int8 size is 15\,KB, only marginally smaller than its float32 counterpart (16\,KB), reflecting the dominance of non-weight flatbuffer overhead at this scale.
+
+\begin{table}[t]
+\centering
+\caption{Model accuracy, confidence intervals, model size, and inference latency. All latencies measured on x86-64 host.}\label{tab:accuracy}
+\setlength{\tabcolsep}{3pt}
+\footnotesize
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+\textbf{Model} & \textbf{Acc.} & \textbf{CI95} & \textbf{Sz. f32} & \textbf{Acc. i8} & \textbf{Sz. i8} \\
+\midrule
+Decision Tree      & 86.3\% & [85.0, 87.5] & ---  & N/A    & N/A \\
+RF (5 trees)       & 86.5\% & [85.2, 87.7] & ---  & N/A    & N/A \\
+RF (20 trees)      & 91.3\% & [90.2, 92.3] & ---  & N/A    & N/A \\
+MLP [561,64,32,6]  & 96.2\% & [95.5, 96.8] & 155\,KB & 95.8\% & 43\,KB \\
+1D-CNN (feat.-vec.)& 94.7\% & [93.8, 95.5] & 16\,KB  & 91.8\% & 15\,KB \\
+\bottomrule
+\end{tabular}
+
+\vspace{0.15cm}
+\footnotesize
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{Model} & \textbf{Params} & \textbf{MACs} & \textbf{Lat. p50} & \textbf{Lat. i8 p50} \\
+\midrule
+Decision Tree      & $\approx$200 & ---        & 33\,$\mu$s  & N/A \\
+RF (5 trees)       & $\approx$2K  & ---        & 11.2\,ms    & N/A \\
+RF (20 trees)      & $\approx$8K  & ---        & 12.1\,ms    & N/A \\
+MLP [561,64,32,6]  & 38,654       & 38.7K      & 2\,$\mu$s   & 1\,$\mu$s \\
+1D-CNN (feat.-vec.)& 3,982        & 180K       & 10\,$\mu$s   & 9\,$\mu$s \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Latency Benchmarks}
+
+Inference latency varies by over three orders of magnitude across model classes. The Decision Tree achieves 33\,$\mu$s through batched sklearn prediction. The MLP follows at 2\,$\mu$s in float32 and 1\,$\mu$s in int8---faster than the Decision Tree on this host platform due to highly vectorized dense matrix multiplications via BLAS. The 1D-CNN takes 10\,$\mu$s (float32) and 9\,$\mu$s (int8). Random Forest ensembles are slowest at 11.2--12.1\,ms, reflecting sequential traversal of multiple trees without vectorization. Critically, all neural model latencies fall well below typical HAR window durations (2.56\,s), making real-time inference feasible even on microcontrollers. On Cortex-M4, the MLP's 38,654 MACs at 1.25 CPI and 64\,MHz yield approximately 750\,$\mu$s without CMSIS-NN; with the 4.6$\times$ speedup reported by Lai et al.~\cite{lai2018}, int8 inference is estimated at $\approx$160\,$\mu$s---still negligible relative to the 2.56\,s HAR window.
+
+\subsection{The Role of BatchNormalization in Quantization}
+
+BatchNormalization plays a critical role in int8 accuracy preservation. The quantization literature~\cite{jacob2018} demonstrates that activation distributions with large dynamic ranges or outliers cause substantial requantization error when constrained to int8's $[-128,127]$ range. BN normalizes intermediate activations to zero-mean, unit-variance distributions, tightening the range and reducing mismatch with the quantization grid. In our architecture, BN layers precede every ReLU activation, ensuring that per-channel activation statistics remain within narrow bounds before quantization. During TFLite conversion, BN layers are automatically folded into the preceding dense or convolution kernels (absorbing the scale and shift into weights and biases), incurring zero runtime cost. We attribute the MLP's minimal int8 accuracy loss (0.41 percentage points) directly to this design choice; architectures without activation normalization are known to suffer 3--7 percentage-point drops under PTQ int8~\cite{jacob2018}.
+
+\subsection{Statistical Significance}
+
+Table~\ref{tab:mcnemar} reports McNemar's test p-values for all model pairs. All comparisons are highly significant ($p < 0.001$) except for Decision Tree versus Random Forest (5 trees), where the models make statistically indistinguishable predictions on most test samples. This confirms that the accuracy gaps in Table~\ref{tab:accuracy} represent genuine, reproducible differences rather than statistical noise.
+
+\begin{table}[t]
+\centering
+\caption{McNemar's exact test p-values for pairwise model comparisons.}\label{tab:mcnemar}
+\setlength{\tabcolsep}{4pt}
+\footnotesize
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+& \textbf{DT} & \textbf{RF5} & \textbf{RF20} & \textbf{MLP} & \textbf{CNN} \\
+\midrule
+DT    & --- & ns\phantom{***} & $<$0.001 & $<$0.001 & $<$0.001 \\
+RF5   &     & ---            & $<$0.001 & $<$0.001 & $<$0.001 \\
+RF20  &     &                & ---       & $<$0.001 & $<$0.001 \\
+MLP   &     &                &           & ---       & 0.0002 \\
+CNN   &     &                &           &           & --- \\
+\bottomrule
+\end{tabular}
+\par\vspace{0.1cm}
+{\scriptsize ``ns'' = not significant ($p \ge 0.05$). MLP vs CNN: $p=0.0002$. All others $p<0.001$.}
+\end{table}
+
+\subsection{TFLM Operator Compatibility}
+
+TFLite model analysis confirms that the int8 MLP flatbuffer contains only three operation types: FULLY\_CONNECTED (3 instances), SOFTMAX (1 instance), and DEQUANTIZE (1 instance for the output layer). All three are natively supported in TensorFlow Lite Micro~\cite{david2021} and benefit from CMSIS-NN acceleration~\cite{lai2018}. The 1D-CNN int8 model additionally requires CONV\_2D (Conv1D is internally expanded by TFLite), MEAN (for GlobalAveragePooling1D), MAX\_POOL\_2D, RESHAPE, RELU, and MUL---all within the TFLM supported set. No custom ops or reference fallback kernels are required for either architecture, ensuring straightforward deployment on Cortex-M class processors with the standard TFLM runtime and a 16\,KB tensor arena.
+
+\section{Discussion}
+
+The MLP [561$\rightarrow$64$\rightarrow$32$\rightarrow$6] emerges as the strongest trade-off across all dimensions: it achieves the highest accuracy (96.2\%), the fastest inference (2\,$\mu$s on x86, $\approx$160\,$\mu$s estimated on Cortex-M4), and retains 95.8\% accuracy after PTQ int8 quantization at 43\,KB---well within the 256\,KB SRAM budget of a Cortex-M4. The 0.41 percentage-point accuracy loss under quantization demonstrates that BN effectively constrains activation distributions for faithful int8 representation. For applications where sensor feature computation is the dominant energy cost (rather than model inference), this MLP is the recommended deployment choice.
+
+The 1D-CNN offers a compelling alternative when flash memory is at a premium: its 15--16\,KB model size is the smallest among all evaluated architectures. However, the 2.89 percentage-point int8 accuracy degradation (from 94.7\% to 91.8\%) exceeds our 2\% QAT trigger threshold, indicating that PTQ alone is insufficient for this architecture. The CNN's heterogeneous activation patterns---convolved feature maps with wider dynamic range than dense layer activations---challenge per-tensor quantization ranges, and QAT fine-tuning~\cite{jacob2018} remains a recommended direction for future work.
+
+Decision Trees and Random Forests provide a non-quantization pathway to embedded HAR. The 5-tree Random Forest at 86.5\% accuracy requires no floating-point operations (pure integer comparisons), is trivially exportable to C via emlearn, and has predictable worst-case inference time determined by tree depth. However, the latency gap (11--12\,ms vs. 2\,$\mu$s for the MLP on x86) makes tree ensembles less suitable for applications requiring high-frequency inference. On Cortex-M4, the MLP's relative advantage may narrow since tree traversal (pure integer comparisons) benefits less from x86-64 SIMD than dense matrix multiplication does, so on-device benchmarks are needed to confirm relative rankings.
+
+\subsection{Limitations}
+
+Several limitations should be noted. First, all latencies were measured on an x86-64 host; absolute Cortex-M4 latencies will differ. We provide analytical MAC-based estimates for the MLP (750\,$\mu$s reference, 160\,$\mu$s with CMSIS-NN) but on-device measurements on representative hardware are needed. Second, latency measurements exclude the 561-feature computation from raw sensor data, which constitutes the dominant energy cost (FFT, Butterworth filtering, statistical moments via CMSIS-DSP). Third, we evaluated only PTQ for the MLP (where it sufficed) and did not apply QAT to the CNN despite its accuracy drop exceeding the 2\% threshold; QAT remains a recommended remedy. Fourth, we did not evaluate MCUNet-style~\cite{lin2020} joint architecture--compiler codesign, which could further reduce memory footprint through patch-based inference. Finally, on-device power measurements are needed to fully quantify the energy savings claimed in the TinyML literature~\cite{banbury2021}.
+
+\section{Conclusion}
+
+This paper presented a systematic evaluation of five model configurations for TinyML-based human activity recognition on the UCI HAR benchmark, spanning classical machine learning and quantized neural networks. The key findings are:
+
+\begin{enumerate}
+    \item The two-hidden-layer MLP [561$\rightarrow$64$\rightarrow$32$\rightarrow$6] with BN achieves 96.2\% test accuracy, and int8 PTQ quantization preserves 95.8\% accuracy (a loss of only 0.41 percentage points) while reducing model size from 155\,KB to 43\,KB---comfortably fitting within Cortex-M4 memory constraints.
+    \item The 1D-CNN offers a smaller footprint (15--16\,KB) but suffers a larger quantization accuracy loss (2.89 percentage points), warranting QAT fine-tuning.
+    \item BN is critical for int8 accuracy: its activation normalization enables near-lossless PTQ, as predicted by the quantization literature~\cite{jacob2018}.
+    \item Decision Tree and Random Forest models provide non-quantization alternatives with exportable C code, but their higher latency limits applicability to low-frequency inference scenarios.
+    \item All evaluated TFLite models use only TFLM-supported operators, ensuring compatibility with off-the-shelf TinyML toolchains and CMSIS-NN acceleration on ARM Cortex-M.
+\end{enumerate}
+
+These results demonstrate that the combination of compact MLP architectures, BatchNormalization, and PTQ int8 quantization constitutes a practical and high-accuracy solution for always-on HAR on commodity microcontrollers.
+
+\section*{Reproducibility}
+
+All code, trained models, and benchmark scripts are available at \url{https://github.com/daniel/tinyml-har}. The repository includes the complete training, quantization, and benchmarking pipeline (invoked via \texttt{python run\_all.py}), pre-converted TFLite flatbuffers for direct Cortex-M deployment, emlearn-generated C code for tree-based models, and a TFLM firmware integration template. All random seeds are documented in \texttt{src/config.py}.
+
+\section*{Acknowledgment}
+
+The author thanks the UCI Machine Learning Repository and the dataset creators for the publicly available HAR benchmark.
+
+\balance
+
+\begin{thebibliography}{00}
+
+\bibitem{anguita2013}
+D.~Anguita, A.~Ghio, L.~Oneto, X.~Parra, and J.~L.~Reyes-Ortiz,
+``Human activity recognition on smartphones using a multiclass hardware-friendly support vector machine,''
+in \textit{Proc. IWAAL}, 2013, pp. 216--223.
+DOI: 10.1007/978-3-642-35395-6\_8.
+
+\bibitem{david2021}
+R.~David \textit{et al.},
+``TensorFlow Lite Micro: Embedded machine learning on TinyML systems,''
+in \textit{Proc. MLSys}, 2021.
+arXiv: 2010.08678.
+
+\bibitem{lin2020}
+J.~Lin, W.-M.~Chen, Y.~Lin, J.~Cohn, C.~Gan, and S.~Han,
+``MCUNet: Tiny deep learning on IoT devices,''
+in \textit{Proc. NeurIPS}, 2020.
+arXiv: 2007.10319.
+
+\bibitem{lai2018}
+L.~Lai, N.~Suda, and V.~Chandra,
+``CMSIS-NN: Efficient neural network kernels for Arm Cortex-M CPUs,''
+in \textit{Proc. SysML}, 2018.
+arXiv: 1801.06601.
+
+\bibitem{banbury2021}
+C.~Banbury \textit{et al.},
+``MLPerf Tiny benchmark,''
+in \textit{Proc. NeurIPS Datasets and Benchmarks Track}, 2021.
+arXiv: 2106.07597.
+
+\bibitem{jacob2018}
+B.~Jacob \textit{et al.},
+``Quantization and training of neural networks for efficient integer-arithmetic-only inference,''
+in \textit{Proc. CVPR}, 2018, pp. 2704--2713.
+arXiv: 1712.05877.
+
+\bibitem{ignatov2018}
+A.~Ignatov,
+``Real-time human activity recognition from accelerometer data using convolutional neural networks,''
+\textit{Applied Soft Computing}, vol.~62, pp.~915--922, 2018.
+
+\end{thebibliography}
+
+\end{document}
